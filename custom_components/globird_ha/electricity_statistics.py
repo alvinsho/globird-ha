@@ -28,7 +28,7 @@ STREAM_LABELS = {
     STREAM_GRID: "Grid import",
     STREAM_GENERAL: "General import",
     STREAM_CONTROLLED: "Controlled load",
-    STREAM_EXPORT: "Solar export",
+    STREAM_EXPORT: "Solar feed in",
 }
 
 BASELINE_LOOKBACK = timedelta(days=400)
@@ -80,9 +80,15 @@ def statistic_id_for(entry_id: str, service_id: str, stream: str) -> str:
     return f"{DOMAIN}:{suffix}"
 
 
-def statistic_name(stream: str, *, service_count: int, service_index: int) -> str:
+def statistic_name(
+    stream: str,
+    *,
+    service_count: int,
+    service_index: int,
+    stream_label: str | None = None,
+) -> str:
     """Return the Energy Dashboard label for one stream."""
-    label = f"GloBird {STREAM_LABELS[stream]}"
+    label = f"GloBird {stream_label or STREAM_LABELS[stream]}"
     if service_count > 1:
         return f"{label} ({service_index + 1})"
     return label
@@ -260,6 +266,65 @@ def build_hourly_consumption(
         if hours
     }
     return ElectricityBuild(streams=streams, skips=tuple(dict.fromkeys(skips)))
+
+
+def build_charge_type_usage(
+    rows: Iterable[Mapping[str, Any]],
+    tz: Any,
+    *,
+    today: date | None,
+) -> dict[str, tuple[str, list[HourlyEnergy]]]:
+    """Return daily import per tariff period as ``{stream: (label, points)}``.
+
+    The interval array on a row covers the whole register-day and is repeated on
+    every time-of-use row, so it cannot be split by tariff. The row's ``usage``
+    can: it is that charge type's total for the day. Each total is stored as one
+    point in the first hour of the local day.
+    """
+    totals: dict[str, dict[date, float]] = {}
+    labels: dict[str, str] = {}
+    unusable: set[tuple[str, date]] = set()
+    for row in rows:
+        role = _register_role(row)
+        if role is None or role == "export":
+            continue
+        charge_type = " ".join(str(row.get("chargeType") or "").split())
+        slug = re.sub(r"[^a-z0-9]+", "_", charge_type.lower()).strip("_")
+        parsed_day = _parse_day(row.get("readDate"))
+        if not slug or parsed_day is None:
+            continue
+        if today is not None and parsed_day >= today:
+            continue
+        stream = f"tou_{slug}"
+        labels.setdefault(stream, charge_type)
+        quality = str(row.get("minQualityMethod") or "").strip().upper()
+        try:
+            usage = float(row.get("usage"))
+        except (TypeError, ValueError):
+            usage = None
+        if quality == "E" or usage is None or not 0 <= usage < float("inf"):
+            unusable.add((stream, parsed_day))
+            continue
+        days = totals.setdefault(stream, {})
+        days[parsed_day] = days.get(parsed_day, 0.0) + usage
+
+    result: dict[str, tuple[str, list[HourlyEnergy]]] = {}
+    for stream in sorted(totals):
+        points = [
+            HourlyEnergy(_first_hour_of_day(day, tz), round(kwh, 6))
+            for day, kwh in sorted(totals[stream].items())
+            if (stream, day) not in unusable
+        ]
+        if points:
+            result[stream] = (labels[stream], points)
+    return result
+
+
+def _first_hour_of_day(day: date, tz: Any) -> datetime:
+    """Return the first whole UTC hour at or after local midnight."""
+    start = datetime(day.year, day.month, day.day, tzinfo=tz).astimezone(timezone.utc)
+    hour = start.replace(minute=0, second=0, microsecond=0)
+    return hour if hour == start else hour + timedelta(hours=1)
 
 
 def plan_statistic_update(

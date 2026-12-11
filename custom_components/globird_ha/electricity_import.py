@@ -21,6 +21,7 @@ from .electricity_statistics import (
     STREAM_LABELS,
     ElectricityBuild,
     HourlyEnergy,
+    build_charge_type_usage,
     build_hourly_consumption,
     daily_graph_notification_id,
     daily_usage_graph_yaml,
@@ -107,6 +108,7 @@ async def async_import_coordinator_data(
     for index, (service_id, rows) in enumerate(services):
         try:
             built = build_hourly_consumption(rows, tz, today=today)
+            tariffs = build_charge_type_usage(rows, tz, today=today)
         except Exception:  # noqa: BLE001 - one service must not block another.
             _LOGGER.exception("Electricity statistics could not be converted")
             continue
@@ -119,6 +121,7 @@ async def async_import_coordinator_data(
             service_index=index,
             service_count=len(services),
             built=built,
+            tariffs=tariffs,
         )
 
 
@@ -130,9 +133,16 @@ async def _async_publish_service(
     service_index: int,
     service_count: int,
     built: ElectricityBuild,
+    tariffs: dict[str, tuple[str, list[HourlyEnergy]]],
 ) -> None:
-    for stream in STREAM_LABELS:
-        desired = built.streams.get(stream) or []
+    streams = [
+        (stream, label, built.streams.get(stream) or [])
+        for stream, label in STREAM_LABELS.items()
+    ]
+    streams.extend(
+        (stream, label, points) for stream, (label, points) in tariffs.items()
+    )
+    for stream, label, desired in streams:
         if not desired:
             continue
         statistic_id = statistic_id_for(entry_id, service_id, stream)
@@ -142,6 +152,7 @@ async def _async_publish_service(
                 stream,
                 service_count=service_count,
                 service_index=service_index,
+                stream_label=label,
             ),
             _mean_type_none(),
         )

@@ -92,7 +92,8 @@ Electricity interval history is imported the same way, without extra portal requ
 - **GloBird Grid import** is general import plus controlled load.
 - **GloBird General import** is the general register, usually E1.
 - **GloBird Controlled load** is controlled load, usually E2, and is omitted when the service has none.
-- **GloBird Solar export** is the feed-in register, usually B1, and is omitted when the service has none. It is not part of grid import. Add it under return to grid in the Energy Dashboard.
+- **GloBird Solar feed in** is the feed-in register, usually B1, and is omitted when the service has none. It is not part of grid import. Add it under return to grid in the Energy Dashboard.
+- **GloBird <tariff period>** (for example Peak Usage, Offpeak Usage): one daily import total for each charge type the portal reports.
 
 Statistic IDs are scoped to the config entry and electricity service, with `globird_ha` as the source. A second electricity service is labelled `(2)`.
 

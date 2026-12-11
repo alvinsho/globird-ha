@@ -552,3 +552,32 @@ def test_solar_export_is_its_own_stream_and_not_part_of_grid_import() -> None:
     assert abs(_kwh(built.streams[stats.STREAM_EXPORT]) - 48.0) < 1e-6
     assert abs(_kwh(built.streams[stats.STREAM_GRID]) - 12.0) < 1e-6
     assert abs(_kwh(built.streams[stats.STREAM_GENERAL]) - 12.0) < 1e-6
+
+
+def test_charge_types_become_daily_streams_without_export_or_current_day() -> None:
+    """Each tariff period keeps its own daily total from the row's ``usage``."""
+    day = date(2026, 11, 1)
+
+    def row(on: date, suffix: str, charge_type: str, usage: float, quality: str = "A"):
+        built = _row(on, suffix, [1.0] * 48, category="USAGE", charge_type=charge_type, quality=quality)
+        built["usage"] = usage
+        return built
+
+    tariffs = stats.build_charge_type_usage(
+        [
+            row(day, "E1", "Peak Usage", 1.5),
+            row(day, "E1", "Offpeak Usage", 12.0),
+            row(day, "E2", "Offpeak Usage", 2.0),
+            row(day, "B1", "Solar Feed In", 40.0),
+            row(date(2026, 11, 2), "E1", "Peak Usage", 3.0, quality="E"),
+            row(date(2026, 11, 9), "E1", "Peak Usage", 9.0),
+        ],
+        SYDNEY,
+        today=date(2026, 11, 9),
+    )
+    assert sorted(tariffs) == ["tou_offpeak_usage", "tou_peak_usage"]
+    label, points = tariffs["tou_offpeak_usage"]
+    assert label == "Offpeak Usage"
+    assert [point.kwh for point in points] == [14.0]
+    assert points[0].start.astimezone(SYDNEY).replace(tzinfo=None) == datetime(2026, 11, 1)
+    assert [point.kwh for point in tariffs["tou_peak_usage"][1]] == [1.5]
