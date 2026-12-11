@@ -379,6 +379,7 @@ async def async_backfill_electricity(
             {
                 "requests": found.chunks,
                 "skipped_register_days": len(found.built.skips),
+                "skipped": list(found.built.skips),
                 "series": {
                     stream: {
                         "first": points[0].start.astimezone(tz).date().isoformat(),

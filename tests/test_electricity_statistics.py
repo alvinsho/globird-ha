@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import pytest
+
 COMPONENT_PATH = Path(__file__).parents[1] / "custom_components"
 INTEGRATION_PATH = COMPONENT_PATH / "globird_ha"
 
@@ -620,3 +622,30 @@ def test_backfill_requests_by_month_and_counts_each_day_once() -> None:
     assert [chunk["days_with_data"] for chunk in found.chunks] == [2, 2]
     assert abs(_kwh(found.built.streams[stats.STREAM_GRID]) - 4 * 48.0) < 1e-6
     assert [point.kwh for point in found.tariffs["tou_peak_usage"][1]] == [48.0] * 4
+
+
+@pytest.mark.parametrize(
+    ("day", "count", "hours"),
+    [
+        (date(2025, 10, 5), 48, 23),
+        (date(2026, 4, 5), 48, 25),
+        (date(2026, 10, 4), 288, 23),
+        (date(2026, 4, 5), 288, 25),
+    ],
+)
+def test_dst_day_sent_as_24_hours_keeps_the_daily_sum(
+    day: date, count: int, hours: int
+) -> None:
+    values = [1.0] * count
+    assert stats._flat_day_interval_minutes(count, day, SYDNEY) is not None
+    points = stats._intervals_to_hours(day, values, SYDNEY)
+    assert points is not None
+    assert len(points) == hours
+    assert len({point.start for point in points}) == hours
+    assert abs(sum(point.kwh for point in points) - count) < 1e-9
+    assert points[0].start.astimezone(SYDNEY).date() == day
+    assert points[-1].start.astimezone(SYDNEY).date() == day
+
+
+def test_ordinary_day_with_a_wrong_count_is_still_rejected() -> None:
+    assert stats._intervals_to_hours(date(2026, 6, 1), [1.0] * 46, SYDNEY) is None

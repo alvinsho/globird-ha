@@ -422,7 +422,10 @@ def _parse_register_days(
                 f"{day.isoformat()} {suffix}: time-of-use rows have different interval arrays"
             )
             continue
-        if interval_minutes_for(len(arrays[0]), day, tz) is None:
+        if (
+            interval_minutes_for(len(arrays[0]), day, tz) is None
+            and _flat_day_interval_minutes(len(arrays[0]), day, tz) is None
+        ):
             skips.append(
                 f"{day.isoformat()} {suffix}: {len(arrays[0])} intervals for a "
                 f"{local_day_minutes(day, tz)}-minute day"
@@ -509,7 +512,7 @@ def _intervals_to_hours(
 ) -> list[HourlyEnergy] | None:
     interval = interval_minutes_for(len(values), day, tz)
     if interval is None:
-        return None
+        return _flat_day_to_hours(day, values, tz)
     slots = _local_interval_starts(day, tz, interval)
     if len(slots) != len(values):
         return None
@@ -523,6 +526,46 @@ def _intervals_to_hours(
     expected_hours = local_day_minutes(day, tz) // 60
     if expected_hours not in {23, 24, 25} or len(totals) != expected_hours:
         return None
+    return [HourlyEnergy(start, kwh) for start, kwh in sorted(totals.items())]
+
+
+def _flat_day_interval_minutes(count: int, day: date, tz: Any) -> int | None:
+    """Return the interval when a DST day was sent as an ordinary 24-hour day."""
+    if local_day_minutes(day, tz) == 1440 or count <= 0 or 1440 % count:
+        return None
+    interval = 1440 // count
+    return interval if interval in ACCEPTED_INTERVAL_MINUTES else None
+
+
+def _flat_day_to_hours(
+    day: date,
+    values: list[float],
+    tz: Any,
+) -> list[HourlyEnergy] | None:
+    """Place 24 hours of wall-clock readings onto a 23 or 25 hour local day.
+
+    The daily total is preserved. Readings in the hour skipped by spring forward
+    land in the following hour. The repeated autumn hour gets its readings once,
+    and its second occurrence is stored as zero.
+    """
+    interval = _flat_day_interval_minutes(len(values), day, tz)
+    if interval is None:
+        return None
+    totals = {
+        slot.astimezone(timezone.utc): 0.0
+        for slot in _local_interval_starts(day, tz, 60)
+    }
+    if any(start.minute for start in totals):
+        return None
+    for index, value in enumerate(values):
+        wall_hour = datetime(
+            day.year, day.month, day.day, index * interval // 60, tzinfo=tz
+        )
+        # A skipped wall time resolves forward; a repeated one to its first pass.
+        utc_hour = wall_hour.astimezone(timezone.utc)
+        if utc_hour not in totals:
+            return None
+        totals[utc_hour] += float(value)
     return [HourlyEnergy(start, kwh) for start, kwh in sorted(totals.items())]
 
 
