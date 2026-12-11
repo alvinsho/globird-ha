@@ -540,3 +540,15 @@ def test_daily_usage_graph_yaml_includes_the_statistic_id() -> None:
     assert stats.daily_graph_notification_id("entry-1", "power") == (
         "globird_ha_daily_usage_graph_entry_1_power"
     )
+
+
+def test_solar_export_is_its_own_stream_and_not_part_of_grid_import() -> None:
+    day = date(2026, 12, 10)
+    general = _row(day, "E1", [0.25] * 48, category="USAGE", charge_type="General Usage")
+    export = _row(day, "B1", [1.0] * 48, category="SOLAR", charge_type="Standard Solar Feed in")
+
+    built = _build([general, export], today=date(2026, 12, 11))
+
+    assert abs(_kwh(built.streams[stats.STREAM_EXPORT]) - 48.0) < 1e-6
+    assert abs(_kwh(built.streams[stats.STREAM_GRID]) - 12.0) < 1e-6
+    assert abs(_kwh(built.streams[stats.STREAM_GENERAL]) - 12.0) < 1e-6

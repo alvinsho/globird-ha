@@ -22,11 +22,13 @@ from .const import DOMAIN
 STREAM_GRID = "grid_import"
 STREAM_GENERAL = "general_import"
 STREAM_CONTROLLED = "controlled_import"
+STREAM_EXPORT = "solar_export"
 
 STREAM_LABELS = {
     STREAM_GRID: "Grid import",
     STREAM_GENERAL: "General import",
     STREAM_CONTROLLED: "Controlled load",
+    STREAM_EXPORT: "Solar export",
 }
 
 BASELINE_LOOKBACK = timedelta(days=400)
@@ -209,7 +211,7 @@ def build_hourly_consumption(
     *,
     today: date | None,
 ) -> ElectricityBuild:
-    """Aggregate portal interval rows into hourly grid, general, and controlled streams."""
+    """Aggregate portal interval rows into hourly import and solar export streams."""
     parsed, skips = _parse_register_days(rows, tz, today=today)
     if not parsed:
         return ElectricityBuild(streams={}, skips=tuple(skips))
@@ -218,9 +220,11 @@ def build_hourly_consumption(
         STREAM_GENERAL: set(),
         STREAM_CONTROLLED: set(),
         STREAM_GRID: set(),
+        STREAM_EXPORT: set(),
     }
     for (_day, suffix, serial), register in parsed.items():
-        required[STREAM_GRID].add((suffix, serial))
+        if register.role != "export":
+            required[STREAM_GRID].add((suffix, serial))
         required[_stream_for_role(register.role)].add((suffix, serial))
 
     buckets: dict[str, dict[datetime, float]] = {
@@ -458,23 +462,27 @@ def _intervals_to_hours(
 
 
 def _register_role(row: Mapping[str, Any]) -> str | None:
-    """Return ``general``, ``controlled``, or None for export and unknown rows."""
+    """Return ``general``, ``controlled``, ``export``, or None for unknown rows."""
     suffix = str(row.get("suffix") or "").strip().upper()
-    if not suffix or suffix.startswith("B"):
+    if not suffix:
         return None
+    if suffix.startswith("B"):
+        return "export"
     category = str(row.get("chargeCategoryCode") or "").strip().upper()
     charge_type = str(row.get("chargeType") or "").strip().lower()
     export_markers = ("export", "feed-in", "feed in")
     if any(marker in category.lower() for marker in export_markers) or any(
         marker in charge_type for marker in export_markers
     ):
-        return None
+        return "export"
     if category in {"CONTROL", "CONTROLLED_LOAD"} or suffix == "E2":
         return "controlled"
     return "general"
 
 
 def _stream_for_role(role: str) -> str:
+    if role == "export":
+        return STREAM_EXPORT
     if role == "controlled":
         return STREAM_CONTROLLED
     return STREAM_GENERAL
