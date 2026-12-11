@@ -581,3 +581,42 @@ def test_charge_types_become_daily_streams_without_export_or_current_day() -> No
     assert [point.kwh for point in points] == [14.0]
     assert points[0].start.astimezone(SYDNEY).replace(tzinfo=None) == datetime(2026, 11, 1)
     assert [point.kwh for point in tariffs["tou_peak_usage"][1]] == [1.5]
+
+
+backfill = importlib.import_module("custom_components.globird_ha.electricity_backfill")
+
+
+def test_backfill_requests_by_month_and_counts_each_day_once() -> None:
+    """Overlapping responses are trimmed to the month that asked for them."""
+    import asyncio
+
+    asked: list[tuple[date, date]] = []
+
+    class Client:
+        async def get_usage(self, *, date_range, **_kwargs):
+            asked.append(date_range)
+            data = []
+            day = date_range[0]
+            while day <= date_range[1]:
+                row = _row(day, "E1", [1.0] * 48, category="USAGE", charge_type="Peak Usage")
+                row["usage"] = 48.0
+                data.append(row)
+                day += timedelta(days=1)
+            return {"data": data, "success": True}
+
+    found = asyncio.run(
+        backfill.async_collect_backfill(
+            Client(),
+            identifier="site",
+            account_service_id=1,
+            meters=[{"serialNumber": "M1"}],
+            tz=SYDNEY,
+            start=date(2026, 10, 30),
+            today=date(2026, 11, 3),
+            pause=0,
+        )
+    )
+    assert asked == [(date(2026, 10, 30), date(2026, 11, 1)), (date(2026, 11, 1), date(2026, 11, 3))]
+    assert [chunk["days_with_data"] for chunk in found.chunks] == [2, 2]
+    assert abs(_kwh(found.built.streams[stats.STREAM_GRID]) - 4 * 48.0) < 1e-6
+    assert [point.kwh for point in found.tariffs["tou_peak_usage"][1]] == [48.0] * 4

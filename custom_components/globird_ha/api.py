@@ -1210,9 +1210,12 @@ class GloBirdClient:
         account_service_id: int | str | None = None,
         is_smart: bool = True,
         days: int = DEFAULT_USAGE_DAYS,
+        date_range: tuple[date, date] | None = None,
     ) -> dict[str, Any]:
         """Fetch usage data for smart or basic meters."""
         from_slash, to_slash, *_ = date_range_for_usage(days)
+        if date_range is not None:
+            from_slash, to_slash = (day.strftime("%Y/%m/%d") for day in date_range)
         path = (
             "/api/site/accountservicetimezonesmartmeterread"
             if is_smart

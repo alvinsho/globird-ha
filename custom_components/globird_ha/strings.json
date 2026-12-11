@@ -101,5 +101,21 @@
         "name": "Weather Summary"
       }
     }
+  },
+  "services": {
+    "backfill_usage": {
+      "name": "Backfill usage history",
+      "description": "Import electricity usage older than the last 31 days, once.",
+      "fields": {
+        "start_date": {
+          "name": "Start date",
+          "description": "Earliest day to import."
+        },
+        "dry_run": {
+          "name": "Check only",
+          "description": "Query GloBird and report what it returns without saving anything."
+        }
+      }
+    }
   }
 }

@@ -7,7 +7,7 @@ affect sensor updates or the gas importer.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import logging
 from typing import Any
 
@@ -15,6 +15,8 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
+from .api import select_meters_for_service
+from .electricity_backfill import MAX_BACKFILL_DAYS, async_collect_backfill
 from .electricity_statistics import (
     BASELINE_LOOKBACK,
     STREAM_GRID,
@@ -36,6 +38,10 @@ from .electricity_statistics import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# The regular import and a backfill both rebuild running totals, so only one
+# may read and write them at a time.
+_PUBLISH_LOCK = asyncio.Lock()
+
 
 def async_setup_electricity_statistics(
     hass: HomeAssistant,
@@ -56,7 +62,8 @@ def async_setup_electricity_statistics(
             _LOGGER.debug("Electricity statistics import is disabled")
             return
         try:
-            await async_import_coordinator_data(hass, entry, coordinator.data)
+            async with _PUBLISH_LOCK:
+                await async_import_coordinator_data(hass, entry, coordinator.data)
         except Exception:  # noqa: BLE001 - keep sensor and gas updates alive.
             _LOGGER.exception("Electricity statistics import failed")
 
@@ -190,7 +197,11 @@ async def _async_publish_stream(
     """
     statistic_id = str(metadata["statistic_id"])
     window_start = desired[0].start
-    window_end = desired[-1].start + timedelta(hours=1)
+    # Read everything after the window too: changing an earlier hour changes
+    # every later running total, including ones past the last desired point.
+    window_end = max(
+        desired[-1].start, datetime.now(timezone.utc)
+    ) + timedelta(days=1)
     stored = await _async_read_sums(hass, statistic_id, window_start, window_end)
     prior = await _async_read_sums(
         hass,
@@ -307,7 +318,83 @@ def _notify_daily_usage_graph(
     )
 
 
+async def async_backfill_electricity(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    coordinator: Any,
+    *,
+    start: date,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Import usage from ``start`` through yesterday, once.
+
+    With ``dry_run`` the portal is queried and summarised but nothing is saved.
+    """
+    tz = dt_util.get_time_zone(hass.config.time_zone)
+    if tz is None:
+        raise ValueError("The Home Assistant time zone is unavailable")
+    today = datetime.now(tz).date()
+    if not today - timedelta(days=MAX_BACKFILL_DAYS) <= start < today:
+        raise ValueError(
+            f"start_date must be before today and within {MAX_BACKFILL_DAYS} days"
+        )
+
+    data = coordinator.data or {}
+    services = iter_electricity_services(data)
+    results: list[dict[str, Any]] = []
+    for index, (service_id, _rows) in enumerate(services):
+        detail = next(
+            value
+            for key, value in data["service_data"].items()
+            if str(key) == service_id
+        )
+        service = detail.get("service") or {}
+        meters = select_meters_for_service(service, detail.get("read_meters"))
+        identifier = service.get("siteIdentifier")
+        if not identifier or not meters:
+            raise ValueError("A service has no meter details yet; try again later")
+        found = await async_collect_backfill(
+            coordinator.client,
+            identifier=str(identifier),
+            account_service_id=service.get("accountServiceId"),
+            meters=meters,
+            tz=tz,
+            start=start,
+            today=today,
+        )
+        if not dry_run:
+            async with _PUBLISH_LOCK:
+                await _async_publish_service(
+                    hass,
+                    entry_id=entry.entry_id,
+                    service_id=service_id,
+                    service_index=index,
+                    service_count=len(services),
+                    built=found.built,
+                    tariffs=found.tariffs,
+                )
+        series = dict(found.built.streams)
+        series.update({s: points for s, (_label, points) in found.tariffs.items()})
+        results.append(
+            {
+                "requests": found.chunks,
+                "skipped_register_days": len(found.built.skips),
+                "series": {
+                    stream: {
+                        "first": points[0].start.astimezone(tz).date().isoformat(),
+                        "last": points[-1].start.astimezone(tz).date().isoformat(),
+                        "kwh": round(sum(p.kwh for p in points), 3),
+                    }
+                    for stream, points in series.items()
+                    if points
+                },
+            }
+        )
+    return {"dry_run": dry_run, "services": results}
+
+
 __all__ = [
+    "async_backfill_electricity",
     "async_import_coordinator_data",
     "async_setup_electricity_statistics",
 ]
