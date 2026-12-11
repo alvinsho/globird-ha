@@ -15,6 +15,7 @@ from .electricity_statistics import (
     ElectricityBuild,
     HourlyEnergy,
     build_charge_type_usage,
+    build_daily_cost,
     build_hourly_consumption,
 )
 
@@ -29,6 +30,7 @@ class Backfill:
     built: ElectricityBuild
     tariffs: dict[str, tuple[str, list[HourlyEnergy]]]
     chunks: list[dict[str, Any]]
+    costs: dict[str, tuple[str, list[HourlyEnergy]]]
 
 
 def month_chunks(start: date, end: date) -> list[tuple[date, date]]:
@@ -43,8 +45,8 @@ def month_chunks(start: date, end: date) -> list[tuple[date, date]]:
     return chunks
 
 
-def _row_day(row: Mapping[str, Any]) -> date | None:
-    raw = str(row.get("readDate") or "").split("T", 1)[0].replace("/", "-")
+def _row_day(row: Mapping[str, Any], key: str = "readDate") -> date | None:
+    raw = str(row.get(key) or "").split("T", 1)[0].replace("/", "-")
     try:
         return datetime.strptime(raw, "%Y-%m-%d").date()
     except ValueError:
@@ -73,6 +75,10 @@ async def async_collect_backfill(
     tariffs: dict[str, tuple[str, dict[datetime, float]]] = {}
     skips: list[str] = []
     chunks: list[dict[str, Any]] = []
+    costs: dict[str, tuple[str, dict[datetime, float]]] = {}
+    smart = any(
+        str(meter.get("meterReadType") or "").lower() != "basic" for meter in usable
+    )
 
     for first, last in month_chunks(start, today - timedelta(days=1)):
         rows: list[dict[str, Any]] = []
@@ -97,6 +103,29 @@ async def async_collect_backfill(
                 and (day := _row_day(row)) is not None
                 and first <= day <= last
             )
+
+        if account_service_id is not None:
+            await asyncio.sleep(pause)
+            payload = await client.get_cost_detail(
+                account_service_id=account_service_id,
+                identifier=identifier,
+                is_smart=smart,
+                date_range=(first, last + timedelta(days=1)),
+            )
+            data = payload.get("data") if isinstance(payload, Mapping) else None
+            if not isinstance(data, list) or payload.get("success") is False:
+                raise ValueError(f"GloBird returned no cost list for {first} to {last}")
+            cost_rows = [
+                row
+                for row in data
+                if isinstance(row, dict)
+                and (day := _row_day(row, "date")) is not None
+                and first <= day <= last
+            ]
+            for stream, (label, points) in build_daily_cost(cost_rows, tz, today=today).items():
+                costs.setdefault(stream, (label, {}))[1].update(
+                    (p.start, p.kwh) for p in points
+                )
 
         built = build_hourly_consumption(rows, tz, today=today)
         for stream, points in built.streams.items():
@@ -124,4 +153,5 @@ async def async_collect_backfill(
         ),
         tariffs={s: (label, points_of(h)) for s, (label, h) in tariffs.items()},
         chunks=chunks,
+        costs={s: (label, points_of(h)) for s, (label, h) in costs.items()},
     )

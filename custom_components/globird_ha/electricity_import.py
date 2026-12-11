@@ -24,6 +24,8 @@ from .electricity_statistics import (
     ElectricityBuild,
     HourlyEnergy,
     build_charge_type_usage,
+    build_daily_cost,
+    cost_statistic_metadata,
     build_hourly_consumption,
     daily_graph_notification_id,
     daily_usage_graph_yaml,
@@ -119,6 +121,11 @@ async def async_import_coordinator_data(
         except Exception:  # noqa: BLE001 - one service must not block another.
             _LOGGER.exception("Electricity statistics could not be converted")
             continue
+        try:
+            costs = build_daily_cost(_cost_rows(data, service_id), tz, today=today)
+        except Exception:  # noqa: BLE001 - cost must not block energy.
+            _LOGGER.exception("Electricity cost could not be converted")
+            costs = {}
         for skip in built.skips:
             _LOGGER.warning("Skipped electricity intervals: %s", skip)
         await _async_publish_service(
@@ -129,7 +136,18 @@ async def async_import_coordinator_data(
             service_count=len(services),
             built=built,
             tariffs=tariffs,
+            costs=costs,
         )
+
+
+def _cost_rows(data: Any, service_id: str) -> list[dict[str, Any]]:
+    """Return the cached cost rows for one service."""
+    for key, detail in data["service_data"].items():
+        if str(key) == service_id:
+            cost = detail.get("cost")
+            rows = cost.get("data") if isinstance(cost, dict) else None
+            return [row for row in rows or [] if isinstance(row, dict)]
+    return []
 
 
 async def _async_publish_service(
@@ -141,6 +159,7 @@ async def _async_publish_service(
     service_count: int,
     built: ElectricityBuild,
     tariffs: dict[str, tuple[str, list[HourlyEnergy]]],
+    costs: dict[str, tuple[str, list[HourlyEnergy]]],
 ) -> None:
     streams = [
         (stream, label, built.streams.get(stream) or [])
@@ -149,11 +168,17 @@ async def _async_publish_service(
     streams.extend(
         (stream, label, points) for stream, (label, points) in tariffs.items()
     )
+    streams.extend(
+        (stream, label, points) for stream, (label, points) in costs.items()
+    )
     for stream, label, desired in streams:
         if not desired:
             continue
         statistic_id = statistic_id_for(entry_id, service_id, stream)
-        metadata = statistic_metadata(
+        make_metadata = (
+            cost_statistic_metadata if stream in costs else statistic_metadata
+        )
+        metadata = make_metadata(
             statistic_id,
             statistic_name(
                 stream,
@@ -372,9 +397,11 @@ async def async_backfill_electricity(
                     service_count=len(services),
                     built=found.built,
                     tariffs=found.tariffs,
+                    costs=found.costs,
                 )
         series = dict(found.built.streams)
         series.update({s: points for s, (_label, points) in found.tariffs.items()})
+        money = {s: points for s, (_label, points) in found.costs.items()}
         results.append(
             {
                 "requests": found.chunks,
@@ -387,6 +414,16 @@ async def async_backfill_electricity(
                         "kwh": round(sum(p.kwh for p in points), 3),
                     }
                     for stream, points in series.items()
+                    if points
+                },
+                "cost": {
+                    stream: {
+                        "first": points[0].start.astimezone(tz).date().isoformat(),
+                        "last": points[-1].start.astimezone(tz).date().isoformat(),
+                        "days": len(points),
+                        "aud": round(sum(p.kwh for p in points), 2),
+                    }
+                    for stream, points in money.items()
                     if points
                 },
             }

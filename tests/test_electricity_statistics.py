@@ -606,6 +606,17 @@ def test_backfill_requests_by_month_and_counts_each_day_once() -> None:
                 day += timedelta(days=1)
             return {"data": data, "success": True}
 
+        async def get_cost_detail(self, *, date_range, **_kwargs):
+            data = []
+            day = date_range[0]
+            while day <= date_range[1]:
+                for category, amount in (("SUPPLY", 1.0), ("USAGE", 2.0)):
+                    data.append(
+                        {"date": f"{day:%Y/%m/%d}", "chargeCategory": category, "amount": amount}
+                    )
+                day += timedelta(days=1)
+            return {"data": data, "success": True}
+
     found = asyncio.run(
         backfill.async_collect_backfill(
             Client(),
@@ -622,6 +633,7 @@ def test_backfill_requests_by_month_and_counts_each_day_once() -> None:
     assert [chunk["days_with_data"] for chunk in found.chunks] == [2, 2]
     assert abs(_kwh(found.built.streams[stats.STREAM_GRID]) - 4 * 48.0) < 1e-6
     assert [point.kwh for point in found.tariffs["tou_peak_usage"][1]] == [48.0] * 4
+    assert [point.kwh for point in found.costs["cost_usage"][1]] == [2.0] * 4
 
 
 @pytest.mark.parametrize(
@@ -649,3 +661,29 @@ def test_dst_day_sent_as_24_hours_keeps_the_daily_sum(
 
 def test_ordinary_day_with_a_wrong_count_is_still_rejected() -> None:
     assert stats._intervals_to_hours(date(2026, 6, 1), [1.0] * 46, SYDNEY) is None
+
+
+def test_daily_cost_keeps_signs_and_skips_unbilled_days() -> None:
+    def row(day: str, category: str, amount: float) -> dict:
+        return {"date": day, "chargeCategory": category, "amount": amount}
+
+    costs = stats.build_daily_cost(
+        [
+            row("2026/04/01", "SUPPLY", 1.0),
+            row("2026/04/01", "USAGE", 0.5),
+            row("2026/04/01", "USAGE", 0.25),
+            row("2026/04/01", "SOLAR", -0.3),
+            row("2026/04/01", "ZEROHERO Credit", -1.0),
+            row("2026/04/02", "SUPPLY", 1.0),
+        ],
+        SYDNEY,
+        today=date(2026, 4, 3),
+    )
+    assert {stream: [p.kwh for p in points] for stream, (_label, points) in costs.items()} == {
+        "cost_other": [-1.0],
+        "cost_solar": [-0.3],
+        "cost_supply": [1.0],
+        "cost_usage": [0.75],
+    }
+    metadata = stats.cost_statistic_metadata("globird_ha:x_cost_usage", "Usage cost", 0)
+    stats.validate_external_statistic(metadata, [(costs["cost_usage"][1][0].start, 0.75)])

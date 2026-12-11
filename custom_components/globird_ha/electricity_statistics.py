@@ -31,6 +31,14 @@ STREAM_LABELS = {
     STREAM_EXPORT: "Solar feed in",
 }
 
+COST_UNIT = "AUD"
+COST_STREAMS = {
+    "SUPPLY": ("cost_supply", "Supply cost"),
+    "USAGE": ("cost_usage", "Usage cost"),
+    "SOLAR": ("cost_solar", "Solar feed in credit"),
+}
+COST_OTHER = ("cost_other", "Other charges and credits")
+
 BASELINE_LOOKBACK = timedelta(days=400)
 SUM_TOLERANCE = 1e-6
 
@@ -130,6 +138,16 @@ def statistic_metadata(statistic_id: str, name: str, mean_type: Any) -> dict[str
     }
 
 
+def cost_statistic_metadata(
+    statistic_id: str, name: str, mean_type: Any
+) -> dict[str, Any]:
+    """Return external-statistic metadata for a money amount."""
+    metadata = statistic_metadata(statistic_id, name, mean_type)
+    metadata["unit_class"] = None
+    metadata["unit_of_measurement"] = COST_UNIT
+    return metadata
+
+
 def validate_external_statistic(
     metadata: Mapping[str, Any],
     points: Iterable[tuple[datetime, float]],
@@ -146,10 +164,9 @@ def validate_external_statistic(
     domain, _, _object_id = statistic_id.partition(":")
     if metadata.get("source") != domain:
         raise ValueError("Statistic source must match the statistic id domain")
-    if metadata.get("unit_class") != "energy":
-        raise ValueError("Electricity statistics require unit_class 'energy'")
-    if metadata.get("unit_of_measurement") != "kWh":
-        raise ValueError("Electricity statistics require unit kWh")
+    unit = (metadata.get("unit_class"), metadata.get("unit_of_measurement"))
+    if unit not in {("energy", "kWh"), (None, COST_UNIT)}:
+        raise ValueError("Electricity statistics require energy in kWh or cost in AUD")
     if metadata.get("has_sum") is not True:
         raise ValueError("Electricity statistics require has_sum")
     mean_type = metadata.get("mean_type")
@@ -318,6 +335,52 @@ def build_charge_type_usage(
         if points:
             result[stream] = (labels[stream], points)
     return result
+
+
+def build_daily_cost(
+    rows: Iterable[Mapping[str, Any]],
+    tz: Any,
+    *,
+    today: date | None,
+) -> dict[str, tuple[str, list[HourlyEnergy]]]:
+    """Return daily cost per category as ``{stream: (label, points)}``.
+
+    Amounts keep the portal's sign, so a solar credit is negative. A day with
+    only the fixed supply charge is not billed yet and is left out. The points
+    reuse ``HourlyEnergy``, with ``kwh`` holding dollars.
+    """
+    days: dict[date, list[tuple[str, float]]] = {}
+    for row in rows:
+        parsed_day = _parse_day(row.get("date"))
+        if parsed_day is None or (today is not None and parsed_day >= today):
+            continue
+        try:
+            amount = float(row.get("amount"))
+        except (TypeError, ValueError):
+            continue
+        if not float("-inf") < amount < float("inf"):
+            continue
+        category = str(row.get("chargeCategory") or "").strip().upper()
+        days.setdefault(parsed_day, []).append((category, amount))
+
+    totals: dict[tuple[str, str], dict[date, float]] = {}
+    for day, entries in days.items():
+        if all(category == "SUPPLY" for category, _amount in entries):
+            continue
+        for category, amount in entries:
+            by_day = totals.setdefault(COST_STREAMS.get(category, COST_OTHER), {})
+            by_day[day] = by_day.get(day, 0.0) + amount
+
+    return {
+        stream: (
+            label,
+            [
+                HourlyEnergy(_first_hour_of_day(day, tz), round(amount, 6))
+                for day, amount in sorted(by_day.items())
+            ],
+        )
+        for (stream, label), by_day in sorted(totals.items())
+    }
 
 
 def _first_hour_of_day(day: date, tz: Any) -> datetime:

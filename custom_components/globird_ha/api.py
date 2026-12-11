@@ -1243,9 +1243,12 @@ class GloBirdClient:
         identifier: str,
         is_smart: bool = True,
         days: int = DEFAULT_USAGE_DAYS,
+        date_range: tuple[date, date] | None = None,
     ) -> dict[str, Any]:
         """Fetch cost detail data."""
         _, _, from_dash, to_dash, *_ = date_range_for_usage(days)
+        if date_range is not None:
+            from_dash, to_dash = (day.isoformat() for day in date_range)
         return await self._request_json(
             "POST",
             "/api/transaction/CostDetail",
